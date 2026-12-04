@@ -93,6 +93,16 @@ pub fn parse(line: &str) -> Option<Intent> {
         }
     }
 }
+fn queue_local_intent(sender: &mpsc::Sender<Event>, intent: Intent) -> bool {
+    sender
+        .try_send(Event {
+            intent,
+            received: Instant::now(),
+            source: crate::trace::Source::LocalControl,
+        })
+        .is_ok()
+}
+
 pub async fn serve(
     sender: mpsc::Sender<Event>,
     logins: mpsc::Sender<auth::Login>,
@@ -236,14 +246,7 @@ pub async fn serve(
                     "ERROR Voice control is unavailable in this device profile\n".into()
                 } else if matches!(intent, Intent::Spectrum(_)) && !capabilities.display {
                     "ERROR Spectrum display is unavailable on this device\n".into()
-                } else if sender
-                    .try_send(Event {
-                        intent,
-                        received: Instant::now(),
-                        from_voice: false,
-                    })
-                    .is_ok()
-                {
+                } else if queue_local_intent(&sender, intent) {
                     "OK\n".into()
                 } else {
                     "BUSY\n".into()
@@ -350,6 +353,14 @@ pub fn login_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_socket_intents_carry_local_origin() {
+        let (sender, mut events) = mpsc::channel(1);
+        assert!(queue_local_intent(&sender, parse("PAUSE").unwrap()));
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.intent, Intent::Pause);
+        assert_eq!(event.source, crate::trace::Source::LocalControl);
+    }
     #[test]
     fn validates_local_commands_and_volume_bounds() {
         assert_eq!(parse("VOLUME 100\n"), Some(Intent::Volume(100)));

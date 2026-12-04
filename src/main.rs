@@ -70,7 +70,7 @@ struct Command {
 const VOICE_EXPIRY: Duration = Duration::from_secs(5);
 struct Prepare {
     intent: voice::Intent,
-    from_voice: bool,
+    source: Source,
     received: Instant,
     epoch: u64,
 }
@@ -929,7 +929,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let (prepared_tx, mut prepared_rx) = mpsc::channel::<(Prepare, bool)>(8);
     let native_worker = tokio::spawn(async move {
         while let Some(request) = native_rx.recv().await {
-            let prepared = voice::prepare_playback(native, request.from_voice)
+            let prepared = voice::prepare_playback(native, request.source)
                 .await
                 .is_ok();
             if prepared_tx.send((request, prepared)).await.is_err() {
@@ -1283,7 +1283,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             },
             Some(event)=voice_rx.recv()=>{
                 if event.received.elapsed()>VOICE_EXPIRY {continue;}
-                if event.from_voice && !voice_enabled {continue;}
+                if event.source == Source::Voice && !voice_enabled {continue;}
                 if is_soloist && let voice::Intent::Play(query)=&event.intent && !soloist::playable(query) {
                     soloist_error="Soloist: text search is not supported; select music in Spotify or pass a spotify:track/album/playlist/episode URI".into();
                     info.backend_error=soloist_error.clone();
@@ -1306,7 +1306,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     },
                     voice::Intent::Retry if is_soloist=>{
-                        if let Some(handle)=spirc.take(){let _=handle.shutdown(Source::intent(event.from_voice));}
+                        if let Some(handle)=spirc.take(){let _=handle.shutdown(event.source);}
                         if let Some(task)=soloist_task.take(){let _=task.await;}
                         let (handle,task,state)=soloist::spawn(base.clone(),options.state_dir.clone(),options.name.clone(),shared.airplay.clone());
                         spirc=Some(Handle::Soloist(handle));soloist_task=Some(task);soloist_state=Some(state);
@@ -1338,7 +1338,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                     },
                     voice::Intent::Volume(volume)=>{
                         mixer.set_master_volume(from_percent(volume));
-                        if let Some(handle)=spirc.as_ref(){let _=handle.set_volume(Source::intent(event.from_voice), mixer.volume());}
+                        if let Some(handle)=spirc.as_ref(){let _=handle.set_volume(event.source, mixer.volume());}
                         continue;
                     },
                     voice::Intent::Release=>{
@@ -1388,7 +1388,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                     voice::Intent::Resume if !active && last_track.is_some()=>true,
                     _=>active,
                 };
-                let request=Prepare{intent,from_voice:event.from_voice,received:event.received,epoch:voice_epoch};
+                let request=Prepare{intent,source:event.source,received:event.received,epoch:voice_epoch};
                 if wanted && native_tx.try_send(request).is_err() {eprintln!("voice: native command queue is full");}
             },
             Some((request,prepared))=prepared_rx.recv()=>{
@@ -1399,21 +1399,21 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                 match intent {
                     voice::Intent::Play(query)=>{
                         if !prepared {eprintln!("voice: could not cancel native conversation");continue;}
-                        let _=handle.activate(Source::intent(request.from_voice));
+                        let _=handle.activate(request.source);
                         let uri=if query.starts_with("spotify:") {query} else {voice::context(&query)};
-                        match handle.load_uri(Source::intent(request.from_voice), uri) {Ok(())=>eprintln!("voice: Spotify music query queued"),Err(e)=>{eprintln!("voice: {e}");if is_soloist {soloist_error=e.to_string();}}}
+                        match handle.load_uri(request.source, uri) {Ok(())=>eprintln!("voice: Spotify music query queued"),Err(e)=>{eprintln!("voice: {e}");if is_soloist {soloist_error=e.to_string();}}}
                     },
                     voice::Intent::Resume if !shared.active.load(Ordering::Acquire) && last_track.is_some()=>{
                         if !prepared {continue;}
-                        let _=handle.activate(Source::intent(request.from_voice));
-                        if handle.load_uri(Source::intent(request.from_voice), last_track.clone().unwrap()).is_ok() {eprintln!("voice: last Spotify track queued");}
+                        let _=handle.activate(request.source);
+                        if handle.load_uri(request.source, last_track.clone().unwrap()).is_ok() {eprintln!("voice: last Spotify track queued");}
                     },
                     intent if shared.active.load(Ordering::Acquire)=>{
                         match intent {
-                            voice::Intent::Pause=>{let _=handle.pause(Source::intent(request.from_voice));},
-                            voice::Intent::Resume=>{let _=handle.play(Source::intent(request.from_voice));},
-                            voice::Intent::Next=>{let _=handle.next(Source::intent(request.from_voice));},
-                            voice::Intent::Previous=>{let _=handle.prev(Source::intent(request.from_voice));},
+                            voice::Intent::Pause=>{let _=handle.pause(request.source);},
+                            voice::Intent::Resume=>{let _=handle.play(request.source);},
+                            voice::Intent::Next=>{let _=handle.next(request.source);},
+                            voice::Intent::Previous=>{let _=handle.prev(request.source);},
                             _=>{},
                         }
                         eprintln!("voice: Spotify transport command queued");
@@ -1438,13 +1438,13 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(target)=guard.restore_target(value,desired)
                             && let Ok(actual)=if target==value {Ok(value)} else {mixer.write(target)} {
                                 shared.volume.store(actual,Ordering::Release);guard.restored();
-                                if let Some(handle)=spirc.as_ref(){let _=handle.set_volume(Source::Unknown, actual);}
+                                if let Some(handle)=spirc.as_ref(){let _=handle.set_volume(Source::VolumeSync, actual);}
                                 eprintln!("volume: restored after Alice conversation");
                         }
                     } else {
                         let previous=shared.volume.swap(value,Ordering::AcqRel);
                         if value!=previous && shared.active.load(Ordering::Acquire)
-                            && let Some(handle)=spirc.as_ref() {let _=handle.set_volume(Source::Unknown, value);}
+                            && let Some(handle)=spirc.as_ref() {let _=handle.set_volume(Source::VolumeSync, value);}
                     }
                 }
                 if player.is_invalid() {eprintln!("receiver: audio worker stopped");break;}
