@@ -1,6 +1,7 @@
 //! Official Soloist stays a separate, user-downloaded process controlled through
 //! its loopback WebSocket API. Our apulse sends optional spectrum levels locally;
 //! no librespot session or key fallback is involved.
+use crate::trace::{self, QueueFailure, SendFailure, Source, Stage};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
@@ -84,6 +85,7 @@ pub struct State {
 }
 impl State {
     fn apply(&mut self, event: &Value) -> bool {
+        trace::event(event);
         match event["type"].as_str().unwrap_or("") {
             "auth_state" => {
                 self.connected = event["logged_in"].as_bool().unwrap_or(false);
@@ -188,8 +190,48 @@ fn volume(v: &Value) -> Option<u16> {
     v.as_u64().filter(|v| *v <= 100).map(|v| v as u16)
 }
 struct Request {
+    source: Source,
     commands: Vec<Value>,
     deadline: Instant,
+}
+impl Request {
+    fn trace(&self, stage: Stage) {
+        if trace::enabled() {
+            for value in &self.commands {
+                trace::wire(self.source, value, stage);
+            }
+        }
+    }
+
+    async fn dispatch<S>(self, socket: &mut S) -> io::Result<()>
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        if Instant::now() >= self.deadline {
+            self.trace(Stage::Expired);
+            return Ok(());
+        }
+        for value in self.commands {
+            let message = Message::Text(value.to_string().into());
+            match tokio::time::timeout_at(self.deadline, socket.send(message)).await {
+                Ok(Ok(())) => trace::wire(self.source, &value, Stage::Sent),
+                Ok(Err(_)) => {
+                    trace::wire(
+                        self.source,
+                        &value,
+                        Stage::SendFailed(SendFailure::WebSocket),
+                    );
+                    // worker errors also reach the status display and receiver log.
+                    return Err(io::Error::other("Soloist WebSocket send failed"));
+                }
+                Err(timeout) => {
+                    trace::wire(self.source, &value, Stage::SendFailed(SendFailure::Timeout));
+                    return Err(io::Error::other(timeout));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 pub struct Handle {
     tx: mpsc::Sender<Request>,
@@ -197,47 +239,79 @@ pub struct Handle {
     state: watch::Receiver<State>,
 }
 impl Handle {
-    fn send(&self, commands: Vec<Value>) -> io::Result<()> {
+    fn send(&self, source: Source, commands: Vec<Value>) -> io::Result<()> {
         if !self.state.borrow().connected {
+            for value in &commands {
+                trace::wire(
+                    source,
+                    value,
+                    Stage::QueueFailed(QueueFailure::NotConnected),
+                );
+            }
             return Err(io::Error::other("Soloist is not logged in"));
         }
-        self.tx
-            .try_send(Request {
-                commands,
-                deadline: Instant::now() + Duration::from_millis(350),
-            })
-            .map_err(|_| io::Error::other("Soloist control unavailable or busy"))
+        let request = Request {
+            source,
+            commands,
+            deadline: Instant::now() + Duration::from_millis(350),
+        };
+        // A successful reservation guarantees a slot. Publish its trace before the
+        // consumer can observe the request, including when it runs on another thread.
+        let permit = self.tx.try_reserve().map_err(|error| {
+            let reason = match error {
+                mpsc::error::TrySendError::Full(_) => QueueFailure::Full,
+                mpsc::error::TrySendError::Closed(_) => QueueFailure::Closed,
+            };
+            request.trace(Stage::QueueFailed(reason));
+            io::Error::other("Soloist control unavailable or busy")
+        })?;
+        request.trace(Stage::Queued);
+        permit.send(request);
+        Ok(())
     }
-    pub fn command(&self, command: &str) -> io::Result<()> {
-        self.send(vec![wire(command)])
+    pub fn command(&self, source: Source, command: &str) -> io::Result<()> {
+        self.send(source, vec![wire(command)])
     }
-    pub fn toggle(&self) -> io::Result<()> {
-        self.command(if self.state.borrow().playing() {
-            "pause"
-        } else {
-            "play"
-        })
+    pub fn toggle(&self, source: Source) -> io::Result<()> {
+        self.command(
+            source,
+            if self.state.borrow().playing() {
+                "pause"
+            } else {
+                "play"
+            },
+        )
     }
-    pub fn release(&self) -> io::Result<()> {
-        self.send(vec![wire("pause"), wire("deactivate")])
+    pub fn release(&self, source: Source) -> io::Result<()> {
+        self.send(source, vec![wire("pause"), wire("deactivate")])
     }
     pub fn shutdown(&self) -> io::Result<()> {
         self.stop.send(true).map_err(io::Error::other)
     }
-    pub fn volume(&self, volume: u16) -> io::Result<()> {
-        self.send(vec![
-            json!({"type":"command","command":"set_volume","volume":volume.min(100)}),
-        ])
+    pub fn volume(&self, source: Source, volume: u16) -> io::Result<()> {
+        self.send(
+            source,
+            vec![json!({"type":"command","command":"set_volume","volume":volume.min(100)})],
+        )
     }
-    pub fn play_uri(&self, uri: String) -> io::Result<()> {
+    pub fn play_uri(&self, source: Source, uri: String) -> io::Result<()> {
         // Search URIs are not part of Soloist's public API. Never silently fall
         // back to librespot or turn a voice search into a different track.
         if !playable(&uri) {
+            trace::record(
+                "soloist",
+                source,
+                "load_uri",
+                Stage::QueueFailed(QueueFailure::InvalidUri),
+            );
             return Err(io::Error::other(
                 "Soloist accepts Spotify track/album/playlist/episode URIs; text search is not supported by its public API",
             ));
         }
-        self.send(vec![json!({"type":"command","command":"play","uri":uri})])
+        self.send(
+            source,
+            vec![json!({"type":"command","command":"play","uri":uri})],
+        )
     }
 }
 pub fn playable(uri: &str) -> bool {
@@ -470,10 +544,7 @@ async fn worker(
                 status=child.wait()=>return Err(exit_error(status?.code())),
                 request=commands.recv()=>{
                     let Some(request)=request else {return Ok(());};
-                    if Instant::now()>=request.deadline {continue;}
-                    for value in request.commands {
-                        tokio::time::timeout_at(request.deadline,socket.send(Message::Text(value.to_string().into()))).await.map_err(io::Error::other)?.map_err(io::Error::other)?;
-                    }
+                    request.dispatch(&mut socket).await?;
                 },
                 message=socket.next()=>{
                     let message=message.ok_or_else(||io::Error::other("Local API disconnected"))?.map_err(io::Error::other)?; seen=Instant::now();
@@ -580,6 +651,145 @@ mod tests {
 #[cfg(test)]
 mod control_tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn command_lifecycle_with_and_without_trace() {
+        // Separate processes exercise the process-wide switch and capture real stderr.
+        if std::env::var_os("SPOTIYA_TRACE_TEST_CHILD").is_none() {
+            for enabled in [false, true] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "soloist::control_tests::command_lifecycle_with_and_without_trace",
+                        "--nocapture",
+                    ])
+                    .env("SPOTIYA_TRACE_TEST_CHILD", "1")
+                    .env("SPOTIYA_CONNECT_TRACE", if enabled { "1" } else { "0" })
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(output.status.success(), "{stderr}");
+                assert!(!stderr.contains("secret"));
+                let records: Vec<_> = stderr
+                    .lines()
+                    .filter(|line| line.starts_with("connect "))
+                    .collect();
+                if !enabled {
+                    assert!(records.is_empty());
+                    continue;
+                }
+                let stages: Vec<_> = records
+                    .iter()
+                    .map(|line| {
+                        for field in ["unix_ms=", "elapsed_ms="] {
+                            assert!(
+                                line.split_whitespace()
+                                    .find_map(|f| f.strip_prefix(field))
+                                    .unwrap()
+                                    .parse::<u128>()
+                                    .is_ok()
+                            );
+                        }
+                        line.split_whitespace()
+                            .find_map(|f| f.strip_prefix("stage="))
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(
+                    stages,
+                    [
+                        "attempt",
+                        "queued",
+                        "attempt",
+                        "queue_failed",
+                        "sent",
+                        "queued",
+                        "expired",
+                        "queued",
+                        "send_failed",
+                        "queued",
+                        "send_failed",
+                        "queue_failed",
+                        "received"
+                    ]
+                );
+                assert!(records[0].contains("source=LocalControl"));
+                assert!(records[3].contains("reason=full"));
+                assert!(records[8].contains("reason=websocket"));
+                assert!(records[10].contains("reason=timeout"));
+                assert!(records[11].contains("reason=closed"));
+            }
+            return;
+        }
+
+        use futures_util::sink;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (stop, _) = watch::channel(false);
+        let (_, state) = watch::channel(State {
+            connected: true,
+            ..Default::default()
+        });
+        let backend = crate::spotify_backend::Handle::Soloist(Handle { tx, stop, state });
+        let uri = "spotify:track:secret0000000000000000";
+        backend.load_uri(Source::LocalControl, uri.into()).unwrap();
+        assert!(backend.pause(Source::Voice).is_err());
+        let receiving = sink::unfold((), |(), msg: Message| async move {
+            assert_eq!(
+                serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap()["uri"],
+                uri
+            );
+            Ok::<_, io::Error>(())
+        });
+        tokio::pin!(receiving);
+        rx.recv()
+            .await
+            .unwrap()
+            .dispatch(&mut receiving)
+            .await
+            .unwrap();
+
+        let crate::spotify_backend::Handle::Soloist(handle) = backend else {
+            unreachable!()
+        };
+        handle.command(Source::Unknown, "secret-expired").unwrap();
+        tokio::time::advance(Duration::from_millis(351)).await;
+        let failing = sink::unfold((), |(), _: Message| async {
+            Err::<(), _>("secret WebSocket error")
+        });
+        tokio::pin!(failing);
+        rx.recv()
+            .await
+            .unwrap()
+            .dispatch(&mut failing)
+            .await
+            .unwrap();
+        handle.command(Source::Unknown, "secret-failed").unwrap();
+        let err = rx
+            .recv()
+            .await
+            .unwrap()
+            .dispatch(&mut failing)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("secret"));
+        handle.command(Source::Unknown, "secret-timeout").unwrap();
+        let pending = sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), io::Error>>()
+        });
+        tokio::pin!(pending);
+        assert!(
+            rx.recv()
+                .await
+                .unwrap()
+                .dispatch(&mut pending)
+                .await
+                .is_err()
+        );
+        drop(rx);
+        assert!(handle.command(Source::Unknown, "secret-closed").is_err());
+        State::default()
+            .apply(&json!({"type":"secret-event","status":"secret","authorization":"secret"}));
+    }
+
     #[test]
     fn key_storage_is_private_atomic_and_preserved_on_invalid_input() {
         let dir =
@@ -644,7 +854,7 @@ mod control_tests {
         let (stop, _) = watch::channel(false);
         let (events, state) = watch::channel(State::default());
         let h = Handle { tx, stop, state };
-        assert!(h.command("play").is_err());
+        assert!(h.command(Source::Unknown, "play").is_err());
         assert!(rx.try_recv().is_err());
         events.send_replace(State {
             connected: true,
@@ -652,17 +862,28 @@ mod control_tests {
             status: "playing".into(),
             ..Default::default()
         });
-        h.toggle().unwrap();
-        assert!(h.command("skip_next").is_err());
+        h.toggle(Source::Buttons).unwrap();
+        assert!(h.command(Source::Unknown, "skip_next").is_err());
         let request = rx.recv().await.unwrap();
+        assert_eq!(request.source, Source::Buttons);
         assert_eq!(request.commands, vec![wire("pause")]);
         assert!(request.deadline > Instant::now());
-        h.release().unwrap();
-        assert_eq!(
-            rx.recv().await.unwrap().commands,
-            vec![wire("pause"), wire("deactivate")]
+        let backend = crate::spotify_backend::Handle::Soloist(h);
+        for source in [Source::Release, Source::AirPlay, Source::YouTube] {
+            backend.disconnect(source, true).unwrap();
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request.source, source);
+            assert_eq!(request.commands, vec![wire("pause"), wire("deactivate")]);
+        }
+        backend.pause(Source::Voice).unwrap();
+        let request = rx.recv().await.unwrap();
+        assert_eq!(request.source, Source::Voice);
+        assert_eq!(request.commands, vec![wire("pause")]);
+        assert!(
+            backend
+                .load_uri(Source::Voice, "spotify:search:radiohead".into())
+                .is_err()
         );
-        assert!(h.play_uri("spotify:search:radiohead".into()).is_err());
         assert!(rx.try_recv().is_err());
     }
 }

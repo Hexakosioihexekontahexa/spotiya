@@ -28,7 +28,7 @@ pub enum Intent {
 pub struct Event {
     pub intent: Intent,
     pub received: Instant,
-    pub from_voice: bool,
+    pub source: crate::trace::Source,
 }
 
 fn without_activation(text: &str) -> &str {
@@ -325,7 +325,8 @@ pub async fn cancel_alice(address: SocketAddr) -> io::Result<()> {
     // Native CLI 'c': AliceCapabilityMethod kind 3, cancel the conversation.
     send_native(address, rpc("AliceCapability", 8, &[8, 3])).await
 }
-pub async fn pause_native(address: SocketAddr) -> io::Result<()> {
+pub async fn pause_native(address: SocketAddr, initiator: crate::trace::Source) -> io::Result<()> {
+    crate::trace::command("native", initiator, "pause_native");
     // Native CLI 'o': PlaybackControlCapabilityMethod kind 1 (pause).
     let mut source = Vec::new();
     put_number(&mut source, 1, 14);
@@ -336,14 +337,26 @@ pub async fn pause_native(address: SocketAddr) -> io::Result<()> {
     let mut method = vec![8, 1];
     put_bytes(&mut method, 5, &source);
     put_number(&mut method, 7, 0);
-    send_native(address, rpc("PlaybackControlCapability", 13, &method)).await
+    send_native(address, rpc("PlaybackControlCapability", 13, &method))
+        .await
+        .inspect_err(|_| {
+            crate::trace::record(
+                "native",
+                initiator,
+                "pause_native",
+                crate::trace::Stage::SendFailed(crate::trace::SendFailure::Native),
+            );
+        })
 }
-pub async fn prepare_playback(address: Option<SocketAddr>, from_voice: bool) -> io::Result<()> {
+pub async fn prepare_playback(
+    address: Option<SocketAddr>,
+    source: crate::trace::Source,
+) -> io::Result<()> {
     if let Some(address) = address {
-        if from_voice {
+        if source == crate::trace::Source::Voice {
             cancel_alice(address).await?;
         }
-        let _ = pause_native(address).await;
+        let _ = pause_native(address, source).await;
     }
     Ok(())
 }
@@ -392,7 +405,7 @@ async fn read_events(
                 let _ = sender.try_send(Event {
                     intent,
                     received: Instant::now(),
-                    from_voice: true,
+                    source: crate::trace::Source::Voice,
                 });
             }
         }
@@ -410,7 +423,7 @@ async fn read_events(
                 let _ = sender.try_send(Event {
                     intent,
                     received: Instant::now(),
-                    from_voice: true,
+                    source: crate::trace::Source::Voice,
                 });
             }
         }
@@ -482,13 +495,17 @@ mod tests {
             }
             objects
         });
-        prepare_playback(Some(address), true).await.unwrap();
+        prepare_playback(Some(address), crate::trace::Source::Voice)
+            .await
+            .unwrap();
         let objects = tokio::time::timeout(Duration::from_secs(2), receiver)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(objects, ["AliceCapability", "PlaybackControlCapability"]);
-        prepare_playback(None, true).await.unwrap();
+        prepare_playback(None, crate::trace::Source::Voice)
+            .await
+            .unwrap();
     }
     #[test]
     fn native_volume_commands_are_distinct_from_music_and_questions() {
@@ -584,7 +601,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(event.intent, intent);
-            assert!(event.from_voice);
+            assert_eq!(event.source, crate::trace::Source::Voice);
         }
         duck.volume.set_enabled(true);
         duck.set_busy(true);

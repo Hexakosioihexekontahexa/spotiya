@@ -1,3 +1,4 @@
+use crate::trace::{self, QueueFailure, Source, Stage};
 use librespot::connect::{LoadRequest, LoadRequestOptions, Spirc};
 use std::{fs, io, path::Path};
 
@@ -42,58 +43,92 @@ pub enum Handle {
     Librespot(Spirc),
     Soloist(crate::soloist::Handle),
 }
+fn queue_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
+    result: Result<(), E>,
+    backend: &'static str,
+    source: Source,
+    action: &'static str,
+) -> io::Result<()> {
+    let stage = if result.is_ok() {
+        Stage::Queued
+    } else {
+        Stage::QueueFailed(QueueFailure::Backend)
+    };
+    trace::record(backend, source, action, stage);
+    result.map_err(io::Error::other)
+}
 macro_rules! transport {
     ($name:ident, $command:literal) => {
-        pub fn $name(&self) -> io::Result<()> {
+        pub fn $name(&self, source: Source) -> io::Result<()> {
+            self.attempt(source, $command);
             match self {
-                Self::Librespot(s) => s.$name().map_err(io::Error::other),
-                Self::Soloist(s) => s.command($command),
+                Self::Librespot(s) => queue_result(s.$name(), "librespot", source, $command),
+                Self::Soloist(s) => s.command(source, $command),
             }
         }
     };
 }
 impl Handle {
+    fn attempt(&self, source: Source, action: &'static str) {
+        let backend = match self {
+            Self::Soloist(_) => "soloist",
+            Self::Librespot(_) => "librespot",
+        };
+        trace::command(backend, source, action);
+    }
     transport!(play, "play");
     transport!(pause, "pause");
     transport!(next, "skip_next");
     transport!(prev, "skip_prev");
     transport!(activate, "activate");
-    pub fn play_pause(&self) -> io::Result<()> {
+    pub fn play_pause(&self, source: Source) -> io::Result<()> {
+        self.attempt(source, "play_pause");
         match self {
-            Self::Librespot(s) => s.play_pause().map_err(io::Error::other),
-            Self::Soloist(s) => s.toggle(),
+            Self::Librespot(s) => queue_result(s.play_pause(), "librespot", source, "play_pause"),
+            Self::Soloist(s) => s.toggle(source),
         }
     }
-    pub fn disconnect(&self, pause: bool) -> io::Result<()> {
+    pub fn disconnect(&self, source: Source, pause: bool) -> io::Result<()> {
+        self.attempt(source, "disconnect");
         match self {
-            Self::Librespot(s) => s.disconnect(pause).map_err(io::Error::other),
-            Self::Soloist(s) => s.release(),
+            Self::Librespot(s) => {
+                queue_result(s.disconnect(pause), "librespot", source, "disconnect")
+            }
+            Self::Soloist(s) => s.release(source),
         }
     }
-    pub fn shutdown(&self) -> io::Result<()> {
+    pub fn shutdown(&self, source: Source) -> io::Result<()> {
+        self.attempt(source, "shutdown");
         match self {
-            Self::Librespot(s) => s.shutdown().map_err(io::Error::other),
-            Self::Soloist(s) => s.shutdown(),
+            Self::Librespot(s) => queue_result(s.shutdown(), "librespot", source, "shutdown"),
+            Self::Soloist(s) => queue_result(s.shutdown(), "soloist", source, "shutdown"),
         }
     }
-    pub fn set_volume(&self, volume: u16) -> io::Result<()> {
+    pub fn set_volume(&self, source: Source, volume: u16) -> io::Result<()> {
+        self.attempt(source, "set_volume");
         match self {
-            Self::Librespot(s) => s.set_volume(volume).map_err(io::Error::other),
-            Self::Soloist(s) => s.volume(crate::percent(volume)),
+            Self::Librespot(s) => {
+                queue_result(s.set_volume(volume), "librespot", source, "set_volume")
+            }
+            Self::Soloist(s) => s.volume(source, crate::percent(volume)),
         }
     }
-    pub fn load_uri(&self, uri: String) -> io::Result<()> {
+    pub fn load_uri(&self, source: Source, uri: String) -> io::Result<()> {
+        self.attempt(source, "load_uri");
         match self {
-            Self::Librespot(s) => s
-                .load(LoadRequest::from_context_uri(
+            Self::Librespot(s) => queue_result(
+                s.load(LoadRequest::from_context_uri(
                     uri,
                     LoadRequestOptions {
                         start_playing: true,
                         ..Default::default()
                     },
-                ))
-                .map_err(io::Error::other),
-            Self::Soloist(s) => s.play_uri(uri),
+                )),
+                "librespot",
+                source,
+                "load_uri",
+            ),
+            Self::Soloist(s) => s.play_uri(source, uri),
         }
     }
 }
