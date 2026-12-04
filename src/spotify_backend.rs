@@ -1,3 +1,4 @@
+use crate::trace::{self, Source};
 use librespot::connect::{LoadRequest, LoadRequestOptions, Spirc};
 use std::{fs, io, path::Path};
 
@@ -44,45 +45,58 @@ pub enum Handle {
 }
 macro_rules! transport {
     ($name:ident, $command:literal) => {
-        pub fn $name(&self) -> io::Result<()> {
+        pub fn $name(&self, source: Source) -> io::Result<()> {
+            self.attempt(source, $command);
             match self {
                 Self::Librespot(s) => s.$name().map_err(io::Error::other),
-                Self::Soloist(s) => s.command($command),
+                Self::Soloist(s) => s.command(source, $command),
             }
         }
     };
 }
 impl Handle {
+    fn attempt(&self, source: Source, action: &'static str) {
+        let backend = match self {
+            Self::Soloist(_) => "soloist",
+            Self::Librespot(_) => "librespot",
+        };
+        trace::command(backend, source, action);
+    }
     transport!(play, "play");
     transport!(pause, "pause");
     transport!(next, "skip_next");
     transport!(prev, "skip_prev");
     transport!(activate, "activate");
-    pub fn play_pause(&self) -> io::Result<()> {
+    pub fn play_pause(&self, source: Source) -> io::Result<()> {
+        self.attempt(source, "play_pause");
         match self {
             Self::Librespot(s) => s.play_pause().map_err(io::Error::other),
-            Self::Soloist(s) => s.toggle(),
+            Self::Soloist(s) => s.toggle(source),
         }
     }
-    pub fn disconnect(&self, pause: bool) -> io::Result<()> {
+    pub fn disconnect(&self, source: Source, pause: bool) -> io::Result<()> {
+        self.attempt(source, "disconnect");
         match self {
             Self::Librespot(s) => s.disconnect(pause).map_err(io::Error::other),
-            Self::Soloist(s) => s.release(),
+            Self::Soloist(s) => s.release(source),
         }
     }
-    pub fn shutdown(&self) -> io::Result<()> {
+    pub fn shutdown(&self, source: Source) -> io::Result<()> {
+        self.attempt(source, "shutdown");
         match self {
             Self::Librespot(s) => s.shutdown().map_err(io::Error::other),
             Self::Soloist(s) => s.shutdown(),
         }
     }
-    pub fn set_volume(&self, volume: u16) -> io::Result<()> {
+    pub fn set_volume(&self, source: Source, volume: u16) -> io::Result<()> {
+        self.attempt(source, "set_volume");
         match self {
             Self::Librespot(s) => s.set_volume(volume).map_err(io::Error::other),
-            Self::Soloist(s) => s.volume(crate::percent(volume)),
+            Self::Soloist(s) => s.volume(source, crate::percent(volume)),
         }
     }
-    pub fn load_uri(&self, uri: String) -> io::Result<()> {
+    pub fn load_uri(&self, source: Source, uri: String) -> io::Result<()> {
+        self.attempt(source, "load_uri");
         match self {
             Self::Librespot(s) => s
                 .load(LoadRequest::from_context_uri(
@@ -93,7 +107,7 @@ impl Handle {
                     },
                 ))
                 .map_err(io::Error::other),
-            Self::Soloist(s) => s.play_uri(uri),
+            Self::Soloist(s) => s.play_uri(source, uri),
         }
     }
 }

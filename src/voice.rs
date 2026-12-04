@@ -325,7 +325,8 @@ pub async fn cancel_alice(address: SocketAddr) -> io::Result<()> {
     // Native CLI 'c': AliceCapabilityMethod kind 3, cancel the conversation.
     send_native(address, rpc("AliceCapability", 8, &[8, 3])).await
 }
-pub async fn pause_native(address: SocketAddr) -> io::Result<()> {
+pub async fn pause_native(address: SocketAddr, initiator: crate::trace::Source) -> io::Result<()> {
+    crate::trace::command("native", initiator, "pause_native");
     // Native CLI 'o': PlaybackControlCapabilityMethod kind 1 (pause).
     let mut source = Vec::new();
     put_number(&mut source, 1, 14);
@@ -343,7 +344,7 @@ pub async fn prepare_playback(address: Option<SocketAddr>, from_voice: bool) -> 
         if from_voice {
             cancel_alice(address).await?;
         }
-        let _ = pause_native(address).await;
+        let _ = pause_native(address, crate::trace::Source::intent(from_voice)).await;
     }
     Ok(())
 }

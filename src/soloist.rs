@@ -1,6 +1,7 @@
 //! Official Soloist stays a separate, user-downloaded process controlled through
 //! its loopback WebSocket API. Our apulse sends optional spectrum levels locally;
 //! no librespot session or key fallback is involved.
+use crate::trace::{self, Source};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
@@ -84,6 +85,7 @@ pub struct State {
 }
 impl State {
     fn apply(&mut self, event: &Value) -> bool {
+        trace::event(event);
         match event["type"].as_str().unwrap_or("") {
             "auth_state" => {
                 self.connected = event["logged_in"].as_bool().unwrap_or(false);
@@ -188,6 +190,7 @@ fn volume(v: &Value) -> Option<u16> {
     v.as_u64().filter(|v| *v <= 100).map(|v| v as u16)
 }
 struct Request {
+    source: Source,
     commands: Vec<Value>,
     deadline: Instant,
 }
@@ -197,39 +200,44 @@ pub struct Handle {
     state: watch::Receiver<State>,
 }
 impl Handle {
-    fn send(&self, commands: Vec<Value>) -> io::Result<()> {
+    fn send(&self, source: Source, commands: Vec<Value>) -> io::Result<()> {
         if !self.state.borrow().connected {
             return Err(io::Error::other("Soloist is not logged in"));
         }
         self.tx
             .try_send(Request {
+                source,
                 commands,
                 deadline: Instant::now() + Duration::from_millis(350),
             })
             .map_err(|_| io::Error::other("Soloist control unavailable or busy"))
     }
-    pub fn command(&self, command: &str) -> io::Result<()> {
-        self.send(vec![wire(command)])
+    pub fn command(&self, source: Source, command: &str) -> io::Result<()> {
+        self.send(source, vec![wire(command)])
     }
-    pub fn toggle(&self) -> io::Result<()> {
-        self.command(if self.state.borrow().playing() {
-            "pause"
-        } else {
-            "play"
-        })
+    pub fn toggle(&self, source: Source) -> io::Result<()> {
+        self.command(
+            source,
+            if self.state.borrow().playing() {
+                "pause"
+            } else {
+                "play"
+            },
+        )
     }
-    pub fn release(&self) -> io::Result<()> {
-        self.send(vec![wire("pause"), wire("deactivate")])
+    pub fn release(&self, source: Source) -> io::Result<()> {
+        self.send(source, vec![wire("pause"), wire("deactivate")])
     }
     pub fn shutdown(&self) -> io::Result<()> {
         self.stop.send(true).map_err(io::Error::other)
     }
-    pub fn volume(&self, volume: u16) -> io::Result<()> {
-        self.send(vec![
-            json!({"type":"command","command":"set_volume","volume":volume.min(100)}),
-        ])
+    pub fn volume(&self, source: Source, volume: u16) -> io::Result<()> {
+        self.send(
+            source,
+            vec![json!({"type":"command","command":"set_volume","volume":volume.min(100)})],
+        )
     }
-    pub fn play_uri(&self, uri: String) -> io::Result<()> {
+    pub fn play_uri(&self, source: Source, uri: String) -> io::Result<()> {
         // Search URIs are not part of Soloist's public API. Never silently fall
         // back to librespot or turn a voice search into a different track.
         if !playable(&uri) {
@@ -237,7 +245,10 @@ impl Handle {
                 "Soloist accepts Spotify track/album/playlist/episode URIs; text search is not supported by its public API",
             ));
         }
-        self.send(vec![json!({"type":"command","command":"play","uri":uri})])
+        self.send(
+            source,
+            vec![json!({"type":"command","command":"play","uri":uri})],
+        )
     }
 }
 pub fn playable(uri: &str) -> bool {
@@ -472,7 +483,9 @@ async fn worker(
                     let Some(request)=request else {return Ok(());};
                     if Instant::now()>=request.deadline {continue;}
                     for value in request.commands {
+                        let action = trace::wire_action(&value);
                         tokio::time::timeout_at(request.deadline,socket.send(Message::Text(value.to_string().into()))).await.map_err(io::Error::other)?.map_err(io::Error::other)?;
+                        trace::sent(request.source, action);
                     }
                 },
                 message=socket.next()=>{
@@ -644,7 +657,7 @@ mod control_tests {
         let (stop, _) = watch::channel(false);
         let (events, state) = watch::channel(State::default());
         let h = Handle { tx, stop, state };
-        assert!(h.command("play").is_err());
+        assert!(h.command(Source::Unknown, "play").is_err());
         assert!(rx.try_recv().is_err());
         events.send_replace(State {
             connected: true,
@@ -652,17 +665,28 @@ mod control_tests {
             status: "playing".into(),
             ..Default::default()
         });
-        h.toggle().unwrap();
-        assert!(h.command("skip_next").is_err());
+        h.toggle(Source::Buttons).unwrap();
+        assert!(h.command(Source::Unknown, "skip_next").is_err());
         let request = rx.recv().await.unwrap();
+        assert_eq!(request.source, Source::Buttons);
         assert_eq!(request.commands, vec![wire("pause")]);
         assert!(request.deadline > Instant::now());
-        h.release().unwrap();
-        assert_eq!(
-            rx.recv().await.unwrap().commands,
-            vec![wire("pause"), wire("deactivate")]
+        let backend = crate::spotify_backend::Handle::Soloist(h);
+        for source in [Source::Release, Source::AirPlay, Source::YouTube] {
+            backend.disconnect(source, true).unwrap();
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request.source, source);
+            assert_eq!(request.commands, vec![wire("pause"), wire("deactivate")]);
+        }
+        backend.pause(Source::Voice).unwrap();
+        let request = rx.recv().await.unwrap();
+        assert_eq!(request.source, Source::Voice);
+        assert_eq!(request.commands, vec![wire("pause")]);
+        assert!(
+            backend
+                .load_uri(Source::Voice, "spotify:search:radiohead".into())
+                .is_err()
         );
-        assert!(h.play_uri("spotify:search:radiohead".into()).is_err());
         assert!(rx.try_recv().is_err());
     }
 }

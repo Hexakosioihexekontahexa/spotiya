@@ -28,8 +28,10 @@ impl AudioGuard {
     pub fn healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire)
     }
+    #[allow(dead_code)] // Retained for restoring the worker after diagnosis.
     pub async fn run(&self, address: std::net::SocketAddr) {
-        self.run_with(|| crate::voice::pause_native(address)).await;
+        self.run_with(|| crate::voice::pause_native(address, crate::trace::Source::AudioGuard))
+            .await;
     }
     async fn run_with<F, Fut>(&self, mut pause: F)
     where

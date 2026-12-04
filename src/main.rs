@@ -49,6 +49,8 @@ mod profiles;
 mod recovery;
 mod screen;
 mod soloist;
+mod trace;
+use trace::Source;
 mod soloist_install;
 mod spectrum;
 mod spotify_backend;
@@ -725,7 +727,7 @@ async fn stop_connection(
     shared.paused.store(false, Ordering::Relaxed);
     shared.active.store(false, Ordering::Release);
     if let Some(handle) = spirc.take() {
-        let _ = handle.shutdown();
+        let _ = handle.shutdown(Source::ConnectionTeardown);
     }
     if let Some(mut task) = task.take()
         && tokio::time::timeout(Duration::from_secs(2), &mut task)
@@ -938,12 +940,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     // Bumped whenever the Spotify connection or ownership changes, so queued intents expire.
     let mut voice_epoch = 0u64;
     let audio_guard = Arc::new(audio_guard::AudioGuard::new());
-    let audio_worker = native.map(|address| {
-        let guard = audio_guard.clone();
-        tokio::spawn(async move {
-            guard.run(address).await;
-        })
-    });
+    // Diagnostic build: keep guard state and teardown, suppress periodic native pauses.
+    let audio_worker = native.map(|_| tokio::spawn(async {}));
     let controls = if caps.controls() {
         let config = profile
             .controls
@@ -1111,8 +1109,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                         spirc=Some(Handle::Librespot(handle));task=Some(tokio::spawn(future));backoff=5;fallback=None;eprintln!("receiver: Spotify connected");
                         if let Some(reply)=pending_login.take(){let _=reply.send(Ok(()));}
                         if let Some(uri)=retry_track.take() && let Some(handle)=spirc.as_ref() {
-                            let _=handle.activate();
-                            let _=handle.load_uri(uri);
+                            let _=handle.activate(Source::Unknown);
+                            let _=handle.load_uri(Source::Unknown, uri);
                         }
                     },
                     Some(Err(e))=>{
@@ -1174,12 +1172,12 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                         airplay::Action::Begin => {
                             if shared.airplay.holds_youtube(){youtube.stop(&shared.airplay).await;}
                             shared.airplay.active.store(true,Ordering::Release);
-                            if let Some(handle)=spirc.as_ref(){let _=handle.disconnect(true);}
+                            if let Some(handle)=spirc.as_ref(){let _=handle.disconnect(Source::AirPlay, true);}
                             player.stop();playback.reset();
                             let released=shared.airplay.spotify_released(Instant::now()+Duration::from_millis(1500)).await;
                             let accepted=shared.airplay.active.load(Ordering::Acquire) && released;
                             if accepted {
-                                if let Some(address)=native {tokio::spawn(voice::pause_native(address));}
+                                if let Some(address)=native {tokio::spawn(voice::pause_native(address, Source::AirPlay));}
                                 info.title.clear();info.artist.clear();info.album.clear();info.duration_ms=0;
                             } else {airplay.stop(&shared.airplay).await;}
                             accepted
@@ -1203,12 +1201,12 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                                     airplay.stop(&shared.airplay).await;
                                 }
                                 shared.airplay.hold_youtube(youtube.control_path());
-                                if let Some(handle)=spirc.as_ref(){let _=handle.disconnect(true);}
+                                if let Some(handle)=spirc.as_ref(){let _=handle.disconnect(Source::YouTube, true);}
                                 player.stop();playback.reset();
                                 let released=shared.airplay.spotify_released(Instant::now()+Duration::from_millis(1500)).await;
                                 let accepted=shared.airplay.holds_youtube() && released;
                                 if accepted {
-                                    if let Some(address)=native {tokio::spawn(voice::pause_native(address));}
+                                    if let Some(address)=native {tokio::spawn(voice::pause_native(address, Source::YouTube));}
                                     info.title.clear();info.artist.clear();info.album.clear();info.duration_ms=0;
                                 } else {shared.airplay.release_youtube();}
                                 accepted
@@ -1269,14 +1267,14 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                     } else {false}
                 } else if let Some(handle)=spirc.as_ref().filter(|_| shared.active.load(Ordering::Acquire)) {
                     match command.action {
-                        0=>handle.play_pause().is_ok(),
-                        1=>handle.next().is_ok(),
-                        2=>handle.prev().is_ok(),
+                        0=>handle.play_pause(Source::Buttons).is_ok(),
+                        1=>handle.next(Source::Buttons).is_ok(),
+                        2=>handle.prev(Source::Buttons).is_ok(),
                         3|4=>{
                             let old=percent(mixer.volume()) as i32;
                             let target=(old+if command.action==3 {5}else{-5}).clamp(0,100) as u16;
                             mixer.set_master_volume(from_percent(target));
-                            handle.set_volume(mixer.volume()).is_ok()
+                            handle.set_volume(Source::Buttons, mixer.volume()).is_ok()
                         },
                         _=>false,
                     }
@@ -1308,7 +1306,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     },
                     voice::Intent::Retry if is_soloist=>{
-                        if let Some(handle)=spirc.take(){let _=handle.shutdown();}
+                        if let Some(handle)=spirc.take(){let _=handle.shutdown(Source::intent(event.from_voice));}
                         if let Some(task)=soloist_task.take(){let _=task.await;}
                         let (handle,task,state)=soloist::spawn(base.clone(),options.state_dir.clone(),options.name.clone(),shared.airplay.clone());
                         spirc=Some(Handle::Soloist(handle));soloist_task=Some(task);soloist_state=Some(state);
@@ -1340,13 +1338,13 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                     },
                     voice::Intent::Volume(volume)=>{
                         mixer.set_master_volume(from_percent(volume));
-                        if let Some(handle)=spirc.as_ref(){let _=handle.set_volume(mixer.volume());}
+                        if let Some(handle)=spirc.as_ref(){let _=handle.set_volume(Source::intent(event.from_voice), mixer.volume());}
                         continue;
                     },
                     voice::Intent::Release=>{
                         if shared.airplay.holds_youtube() {let _=youtube.send("STOP");}
                         else if shared.airplay.active.load(Ordering::Acquire) {airplay.stop(&shared.airplay).await;}
-                        if let Some(handle)=spirc.as_ref(){let _=handle.disconnect(true);}
+                        if let Some(handle)=spirc.as_ref(){let _=handle.disconnect(Source::Release, true);}
                         voice_epoch+=1;
                         playback.reset();shared.paused.store(false,Ordering::Relaxed);
                         shared.active.store(false,Ordering::Release);audio_guard.set_playing(false);
@@ -1401,21 +1399,21 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                 match intent {
                     voice::Intent::Play(query)=>{
                         if !prepared {eprintln!("voice: could not cancel native conversation");continue;}
-                        let _=handle.activate();
+                        let _=handle.activate(Source::intent(request.from_voice));
                         let uri=if query.starts_with("spotify:") {query} else {voice::context(&query)};
-                        match handle.load_uri(uri) {Ok(())=>eprintln!("voice: Spotify music query queued"),Err(e)=>{eprintln!("voice: {e}");if is_soloist {soloist_error=e.to_string();}}}
+                        match handle.load_uri(Source::intent(request.from_voice), uri) {Ok(())=>eprintln!("voice: Spotify music query queued"),Err(e)=>{eprintln!("voice: {e}");if is_soloist {soloist_error=e.to_string();}}}
                     },
                     voice::Intent::Resume if !shared.active.load(Ordering::Acquire) && last_track.is_some()=>{
                         if !prepared {continue;}
-                        let _=handle.activate();
-                        if handle.load_uri(last_track.clone().unwrap()).is_ok() {eprintln!("voice: last Spotify track queued");}
+                        let _=handle.activate(Source::intent(request.from_voice));
+                        if handle.load_uri(Source::intent(request.from_voice), last_track.clone().unwrap()).is_ok() {eprintln!("voice: last Spotify track queued");}
                     },
                     intent if shared.active.load(Ordering::Acquire)=>{
                         match intent {
-                            voice::Intent::Pause=>{let _=handle.pause();},
-                            voice::Intent::Resume=>{let _=handle.play();},
-                            voice::Intent::Next=>{let _=handle.next();},
-                            voice::Intent::Previous=>{let _=handle.prev();},
+                            voice::Intent::Pause=>{let _=handle.pause(Source::intent(request.from_voice));},
+                            voice::Intent::Resume=>{let _=handle.play(Source::intent(request.from_voice));},
+                            voice::Intent::Next=>{let _=handle.next(Source::intent(request.from_voice));},
+                            voice::Intent::Previous=>{let _=handle.prev(Source::intent(request.from_voice));},
                             _=>{},
                         }
                         eprintln!("voice: Spotify transport command queued");
@@ -1440,13 +1438,13 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(target)=guard.restore_target(value,desired)
                             && let Ok(actual)=if target==value {Ok(value)} else {mixer.write(target)} {
                                 shared.volume.store(actual,Ordering::Release);guard.restored();
-                                if let Some(handle)=spirc.as_ref(){let _=handle.set_volume(actual);}
+                                if let Some(handle)=spirc.as_ref(){let _=handle.set_volume(Source::Unknown, actual);}
                                 eprintln!("volume: restored after Alice conversation");
                         }
                     } else {
                         let previous=shared.volume.swap(value,Ordering::AcqRel);
                         if value!=previous && shared.active.load(Ordering::Acquire)
-                            && let Some(handle)=spirc.as_ref() {let _=handle.set_volume(value);}
+                            && let Some(handle)=spirc.as_ref() {let _=handle.set_volume(Source::Unknown, value);}
                     }
                 }
                 if player.is_invalid() {eprintln!("receiver: audio worker stopped");break;}
